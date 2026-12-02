@@ -1,253 +1,167 @@
-## GitHub Actions 简介
+## 学习思路
 
-GitHub Actions 是 GitHub 自带的持续集成 / 持续交付（CI/CD）服务：在仓库里放一个 YAML 文件，声明"什么时候、在什么环境、执行哪些步骤"，GitHub 就会在代码推送、发 PR 等时机自动跑起来。
+不要从 YAML 语法入手，从"它替你消除了什么痛苦"入手。这样面试时讲出来是有逻辑的，而不是背配置项。
 
-官方文档：https://docs.github.com/zh/actions
-入门教程（中文）：https://docs.github.com/zh/actions/get-started/quickstart
+> 配套阅读：[GitHub Actions 笔记](github-actions.md)（那份讲具体语法，这份讲流程设计）
 
-## 核心概念
+## 一、CI/CD 到底在解决什么问题
 
-### 基本元素
+先看没有 CI/CD 的世界，一家小公司、3 个后端：
 
-| 概念 | 含义 |
+1. 张三写完了功能，本地 `mvn test` 通过，push 到 `dev` 分支。
+2. 李四也在改同一个模块，两人各自"本地能跑"。
+3. 周三要发版，谁来合并？合并后谁跑一遍全量测试？——谁都怕，于是拖到周四。
+4. 周四合并，冲突一堆，手动解决，谁也不知道解决对没对。
+5. 打包：某人本地 `mvn package`，把 jar 用微信 / SFTP 传给运维。
+6. 运维部署到测试环境，启动，报错——"我本地是好的啊"（JDK 版本、配置、依赖差异）。
+7. 发版当天通宵，回滚靠"把上一个 jar 再传回去"。
+
+CI/CD 就是把这 7 步全部变成**机器在每次提交时自动执行、结果可复现、失败立刻通知**。
+
+所以它的本质不是"自动化脚本"，而是三件事：
+
+| 它消灭的东西 | 靠什么机制 |
 | --- | --- |
-| workflow（工作流） | 一次自动化流程，对应一个 YAML 文件 |
-| event（事件） | 触发条件，如 `push`、`pull_request`、`schedule`、手动触发 |
-| job（任务） | workflow 里的一个任务，默认不同 job 并行、跑在不同的机器上 |
-| step（步骤） | job 里的一步，按顺序执行，失败即中止该 job |
-| action（动作） | 可复用的步骤，用 `uses:` 引用，如 `actions/checkout@v4` |
-| runner（运行器） | 执行 job 的机器，`runs-on` 指定，如 `ubuntu-latest` |
+| "我本地能跑" | 每次提交在**干净、统一的机器**上重跑一遍 |
+| "不知道什么时候坏的" | 每次提交都验证，问题定位到**单个 commit** |
+| "发版靠人肉、靠通宵" | 把打包、部署也写成流水线，**可重复执行** |
 
-几个要点：
+一句话定义（面试可以直接说）：
 
-* 一个 step 只能是 `run`（跑命令）或 `uses`（用现成 action）之一。
-* job 之间默认并行，用 `needs` 声明依赖顺序。
-* action 可以被别人引用，引用格式是 `owner/repo@版本`，例如 `actions/setup-node@v4`。
+> **CI/CD 是把"从提交代码到交付给用户"的全过程自动化、标准化，让每次变更都以小步、可验证、可回滚的方式进入生产。**
 
-### 最小示例
+## 二、先把 CI 和 CD 拆开
 
-```yaml
-name: Hello CI
+这是最容易含糊的地方。CI 和 CD 不是一个东西。
 
-# 触发条件：推送到 main、或向 main 发 PR
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+### CI（Continuous Integration，持续集成）
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: 拉取代码
-        uses: actions/checkout@v4
+开发者频繁（每天多次）把代码合回主干，每次合并都自动触发：编译 → 静态检查 → 单元测试 → 打包。目的是**尽早发现集成问题**。
 
-      - name: 打印信息
-        run: |
-          echo "分支: ${{ github.ref_name }}"
-          echo "提交: ${{ github.sha }}"
-```
+### CD 有两个含义
 
-`${{ }}` 里是表达式，`github` 是上下文对象，常用的有 `github.ref_name`（分支名）、`github.sha`、`github.event_name`（事件名）、`github.repository`。
+这是高频面试点：
 
-### 触发方式
+* **Continuous Delivery（持续交付）**：每次通过流水线的代码都**自动构建出可发布版本**，但"发到生产"需要人点一下确认。生产发布是**一键**的，但不自动。
+* **Continuous Deployment（持续部署）**：连最后那一下也不用点，通过所有测试就**自动上生产**。
 
-```yaml
-on:
-  push:                     # 推送触发
-    branches: [main]
-    tags: ["v*"]            # 打 v1.0.0 这类标签也触发
-  pull_request:             # PR 触发
-    branches: [main]
-  schedule:                 # 定时触发，cron 用 UTC 时间
-    - cron: "0 18 * * *"    # 北京时间每天 02:00
-  workflow_dispatch:        # 允许在网页上手动点按钮运行
-```
-
-注意：
-
-* `schedule` 的 cron 是 UTC，北京时间要减 8 小时换算。
-* 用 `workflow_dispatch` 可以在 Actions 页面手动触发并填参数。
-* `pull_request` 默认只对"目标分支是本仓库分支"的 PR 生效，来自 fork 的 PR 拿不到 secrets，这是安全设计。
-
-## 项目架构
-
-### 本地文件位置
-
-workflow 文件放在仓库根目录的 `.github/workflows/` 下，后缀 `.yml` 或 `.yaml`，文件名随意。一个仓库可以有多个 workflow 文件，GitHub 发现就会按各自的事件触发。
+关系可以这样记：
 
 ```
-项目根目录
-└── .github
-    └── workflows
-        ├── ci.yml
-        └── deploy.yml
+CI ──────────────► 持续交付 ──► 持续部署
+(每次提交都验证)   (随时可发布，    (自动发布，
+                    发布需人确认)    不需人确认)
 ```
 
-### GitHub 查看位置
+大多数公司停在前两档：**CI 做得很扎实，持续交付做到"一键发布"，但生产发布永远留一个人为闸门**。这不是技术不行，是风险控制——所以面试时你说"我们做到持续交付，生产发布保留人工审批"，比吹"我们全自动"更可信。
 
-可在 GitHub 仓库的 Actions 页面查看 workflow 运行情况，点进某次运行可以看到每个 job 的日志。
+### CI 与 CD 的衔接点
 
+一个常见的困惑：合到 main 触发"编译 → 测试 → 打包"，这整段属于 CI 还是 CD？
 
+答案：**整段都是 CI**，打包只是 CI 的产出，不是交付动作。
 
-## 一个 Java / Maven 的完整例子
+**为什么打包属于 CI**：CI 的经典定义（Martin Fowler）是"每次集成都由一次自动化构建（包含测试）来验证"。构建本身就是验证手段——能编译、测试过、打得出包，证明集成后依赖和配置是自洽的。所以打包在 CI 里是**证据**，不是**成果**。
 
-```yaml
-name: Java CI
+**为什么打包不是交付**，用三问判断：
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+| 提问 | 打完包之后 |
+| --- | --- |
+| 产物进入运行环境了吗？ | 否，只是躺在 artifact 存储 / 镜像仓库里 |
+| 有人或服务能观察到行为变化吗？ | 否 |
+| 能回滚到上一个运行版本吗？ | 否，根本还没有运行版本 |
 
-# 最小权限：默认只读，需要写操作时单独声明
-permissions:
-  contents: read
+三个都回答"否"→ 还在 CI。类比：打包是**把菜做好、装盒封口**，部署是**送到客人桌上**。
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+**衔接契约**：artifact 是 CI 交给 CD 的不可变产物，"构建一次、部署多次"就是靠这个契约保证"你测的就是你发的"。具体分工：
 
-    steps:
-      - uses: actions/checkout@v4
+| 动作 | 属于 |
+| --- | --- |
+| 编译、单测、静态检查 | CI |
+| 打 jar / 构建镜像 | CI（产出可交付单元） |
+| 推镜像到 registry | CI 的尾部（入库，不是上线） |
+| 部署到 dev / 预发 | **CD 的起点** |
+| 一键发生产（带审批） | 持续交付 |
+| 自动发生产 | 持续部署 |
 
-      # 安装 JDK，同时用 setup-java 自带的 cache 缓存 ~/.m2
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
+**一个例外**：如果产品本身是被发布的库（npm / PyPI / Maven 中央仓库），`publish` 到 registry 的那一刻消费者就在用了，**这一步就是交付**。所以边界不看"有没有产出文件"，而看"谁是用户、哪里是运行环境"：交付应用要部署到环境，交付库发布即完成。
 
-      - name: 编译与单测
-        run: mvn -B -ntp verify
+一个实践补充：CI 不该只在 merge 之后跑。PR 阶段就该跑，提前拦住"会不会弄坏 main"；merge 后那次是兜底。实现上建议把 `ci.yml`（编译 / 测试 / 打包）和 `deploy.yml`（按环境部署）分成两个 workflow，比塞在一个文件里更清晰。
 
-      # 把构建产物 jar 上传，供下载或后续 job 使用
-      - name: 上传 jar
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-jar
-          path: target/*.jar
-          retention-days: 7
+## 三、一条流水线的骨架（心智模型）
+
+不管 GitHub Actions、GitLab CI 还是 Jenkins，抽象出来都是这五段。**记住这张图，任何平台的配置你都能对上号**：
+
+```
+① 触发 Trigger      push / PR / tag / 定时 / 手动
+        │
+② 准备 Prepare      拉代码 → 装运行时 → 恢复缓存（依赖）
+        │
+③ 验证 Verify       静态检查(lint) → 编译 → 单元测试 →（可选）集成测试
+        │
+④ 产出 Package      打包 jar / 镜像 image / 前端 dist，上传为 artifact
+        │
+⑤ 交付 Deploy       dev 环境 → 预发 → 生产（逐级，带审批）
 ```
 
-几个说明：
+配套的三个横切关注点，**面试官很爱问**：
 
-* `-B` 是批处理模式，日志不带进度条，适合 CI；`-ntp` 关掉下载进度输出，让日志更干净。
-* `cache: maven` 会按 `pom.xml` 的哈希缓存依赖，命中后构建大幅提速。
-* 上传的 artifact 默认保留 90 天，可以用 `retention-days` 缩短。
+* **缓存（cache）**：依赖（`~/.m2`、`node_modules`）不必每次重下。key 要跟着依赖文件哈希走。
+* **制品（artifact）**：一次构建、多处部署。**同一个 jar / 镜像从测试环境一路走到生产，不要每个环境重新构建**——这是"构建一次，部署多次"原则，能保证你测的就是你发的。
+* **密钥（secret）**：密码、token 绝不能进代码仓库，放平台的 Secrets 里，运行时注入。
 
-## 需要数据库的测试
+## 四、PR 与 merge：合并流程中的 CI
 
-job 里可以起 sidecar 容器，测试连 `localhost:3306` 即可：
+### 一句话区分
 
-```yaml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8
-        env:
-          MYSQL_ROOT_PASSWORD: root
-          MYSQL_DATABASE: test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -proot"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
-      - run: mvn -B -ntp test
+**merge 是一个 git 动作**（把 B 分支的内容写进 A 分支），**PR 是一个平台流程**（"我请求把 B 合进 A"的申请单，附带评审区和自动检查闸门）。PR 的结尾通常就是一次 merge——但 merge 不一定需要 PR。
+
+`git` 里没有 "pull request" 这个命令，`git merge` 一样能合并，只是没人评审、没人拦你、没有记录。GitLab 叫它 **Merge Request（MR）**，其实更准确：你是在请求对方 merge。GitHub 叫 Pull Request 是历史包袱（早期维护者用 `git pull` 来取你的分支），两者是同一个东西。
+
+### 代码是怎么流动的
+
+```
+commit   本地存档              git 命令
+push     推到远程分支           git push
+PR       申请把分支合进 main    平台（GitHub/GitLab）的概念
+merge    真正写进 main          git merge 或平台按钮
 ```
 
-`options` 里的健康检查用来等数据库真正就绪，否则测试可能连不上就报错。
+PR 只是夹在"推上去"和"合进去"之间的一段有闸门的流程。
 
-## 多版本矩阵
+### merge 与 PR 对照
 
-想同时在多个 JDK 版本上验证：
+| | merge | PR |
+| --- | --- | --- |
+| 本质 | git 的合并操作 | 平台上的合并申请流程 |
+| 存在哪里 | git 仓库（提交历史里） | 平台的数据库里 |
+| 谁执行 | 任何人本地都能做 | CI 通过 + 评审通过后，由平台按钮执行 |
+| 能带评审 | 不能 | 能（评论、按行评论、approve） |
+| 能带自动检查 | 不能 | 能（PR 上跑 CI，失败就禁止合并） |
+| 能留讨论记录 | 不能 | 能（为什么这么改、谁批的） |
+| 能否阻止合并 | 不能 | 能（分支保护规则） |
 
-```yaml
-jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false          # 一个组合失败不影响其它组合
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        java: ["11", "17", "21"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.java }}
-      - run: mvn -B -ntp verify
-```
+一句话：**merge 是结果，PR 是过程。**
 
-注意：3 个 JDK × 2 个系统 = 6 个 job 并行，每个都算时长，别滥用。
+平台执行合并时还有三种落法：**merge commit**（保留分支结构）、**squash**（整个 PR 压成一个提交）、**rebase**（逐个提交重放到 main 上）。squash 让 main 历史干净、按 PR 粒度回滚，但丢失提交粒度。
 
-## 机密信息
 
-密码、Token 一律放仓库的 Settings → Secrets and variables → Actions 里，然后这样用：
+### PR 上的 CI 和 merge 后的 CI 是两次
 
-```yaml
-      - name: 登录镜像仓库
-        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-```
+不是二选一，是分工：
 
-注意：
+| | PR 上的 CI | merge 后的 CI |
+| --- | --- | --- |
+| 时机 | 合并**之前** | 合并**之后** |
+| 目的 | 提前拦住"会不会弄坏 main" | 兜底 + 产出可发布 artifact |
+| 跑在什么上 | GitHub 的 `pull_request` 事件在**模拟合并后的结果**（`refs/pull/N/merge`）上跑，不是你分支的原始状态 | main 的最新提交 |
 
-* secrets 在日志里会被自动打码，但**不要**把 secret 拼进命令行参数再 echo 出来，容易绕过打码泄露。
-* PR 来自 fork 时拿不到 secrets，这是为了防止别人偷你的密钥。
-* 环境变量（非机密）放在仓库 Variables 里，用 `vars.XXX` 引用。
+第二行是很多人忽略的点：GitHub 跑 PR 的 CI 时，会先造一个"base 分支 + 你的分支"的合成提交再跑，等于**预演了合并后的 main**。所以两个分支各自绿、合起来语义冲突，也能被发现。
 
-## 权限与 GITHUB_TOKEN
+> 安全提示：`pull_request_target` 跑在 base 分支上下文，能拿到 secrets，但**不要在它里面 checkout 并执行 PR 的代码**，否则等于把 secrets 交给外部 PR。
 
-每次 workflow 运行都会自动注入一个 `GITHUB_TOKEN`，用来操作仓库（推代码、发 release、评论 PR 等）。默认权限通常只有读，要写就显式声明：
+### 多团队实践上的建议
 
-```yaml
-permissions:
-  contents: write
-  pull-requests: write
-```
-
-原则是最小权限：哪个 job 需要什么就给什么，不要图省事写 `write-all`。
-
-## 节省时间的小技巧
-
-```yaml
-# 同一分支连续推送时，取消上一次还在跑的运行
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-```
-
-* 用 `actions/cache@v4` 缓存构建目录，但缓存 key 要带上依赖文件哈希，例如 `${{ hashFiles('**/pom.xml') }}`。
-* 慢的步骤拆到后面的 job，先用 `needs` 串起来，让"编译 + 快测"先给出结果。
-* 只想在特定路径变更时触发，可以用 `paths` 过滤。
-
-## 常见坑
-
-* 引用的 action 用 `@master` 这种浮动版本，上游一改你的流水线就可能挂，**固定到 `@v4` 或 commit SHA**。
-* 默认分支现在叫 `main`，网上很多老教程写的 `master` 直接抄会不触发。
-* `run` 默认在仓库根目录执行，子目录项目要写 `working-directory: backend`。
-* 一个 job 内的 step 之间文件是保留的（同一台机器），但 job 之间不保留，跨 job 传文件要用 artifact。
-* `runs-on` 的 runner 是干净环境，每次都要重新 checkout 和装依赖，别指望状态残留。
-* 免费额度：公开仓库一般免费，私有仓库按账户计划给一定分钟数，超出按分钟计费，具体以 GitHub 官网当前价格为准。
-
-## 参考
-
-* GitHub Actions 中文文档：https://docs.github.com/zh/actions
-* 持续集成（官方）：https://docs.github.com/zh/actions/get-started/continuous-integration
-* Action 市场：https://github.com/marketplace?type=actions
-* 阮一峰《GitHub Actions 入门教程》：https://www.ruanyifeng.com/blog/2019/09/getting-started-with-github-actions.html （概念讲得清楚，但示例是 2019 年的，`@master` 和 `master` 分支要按现在的写法改）
+* 反对"每个团队拉一条长期 feature 分支"。正确姿势是**主干开发 + 短分支 + 强制 PR + 必需状态检查**（required status checks），让 main 永远处于绿的状态。
+* **分支保护规则比 PR 本身更重要**：main 一红，所有团队都停摆。
+* 高流量的仓库可以上 **merge queue**（GitHub Merge Queue / GitLab Merge Trains）：多个 PR 排队，逐个在最新 main 上验证后依次合并，避免"各自绿、合起来红"的连环失败。
