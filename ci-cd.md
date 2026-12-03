@@ -106,9 +106,64 @@ CI ──────────────► 持续交付 ──► 持续�
 
 配套的三个横切关注点，**面试官很爱问**：
 
-* **缓存（cache）**：依赖（`~/.m2`、`node_modules`）不必每次重下。key 要跟着依赖文件哈希走。
+* **缓存（cache）**：依赖（`~/.m2`、`node_modules`）不必每次重下。key 要跟着依赖文件哈希走（实现细节见下）。
 * **制品（artifact）**：一次构建、多处部署。**同一个 jar / 镜像从测试环境一路走到生产，不要每个环境重新构建**——这是"构建一次，部署多次"原则，能保证你测的就是你发的。
 * **密钥（secret）**：密码、token 绝不能进代码仓库，放平台的 Secrets 里，运行时注入。
+
+### 缓存（cache）在 GitHub 里怎么实现
+
+一句话：**把目录打包、传到 GitHub 的缓存服务，下次按 key 找回来**，本质是一个带前缀匹配、按分支隔离的键值存储。
+
+手写用 `actions/cache@v4`：
+
+```yaml
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            m2-
+```
+
+* `key` 精确匹配：命中就把归档解压回 `path`。
+* `restore-keys` 前缀匹配：精确没中时，退而取最近的一份前缀命中，算"部分命中"。
+* **保存看 Post**：解压发生在 job 开头，保存发生在 job 结束时的 post 步骤——所以这轮到底存了什么，要到运行末尾才看得出来。
+* **按 ref 隔离**：当前分支、PR 的 base 分支、默认分支的缓存可以恢复；PR 里新建的缓存只归这个 PR 用。所以同一份依赖在 PR 和 main 上会各存一份（实测见第五章）。
+* **有寿命**：仓库总量上限 10GB，7 天没被访问会自动清除，超量按 LRU 淘汰；归档格式的版本一变，也会整体不命中。
+
+`setup-java` 的 `cache: maven` 就是这套机制的预设封装：key 用 `setup-java-<平台>-maven-<pom.xml 哈希>`，path 是 `~/.m2/repository`，保存同样走 post。
+
+### 制品（artifact）在 GitHub 里怎么实现
+
+一句话：runner 用完即弃，artifact 是把产物**上传到 GitHub、按某一次 run 保存**，运行结束后仍然能下载。
+
+```yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/*.jar
+          retention-days: 7
+```
+
+* `name` 是下载时的文件名；**同一次运行内必须唯一**（重复会直接报错），不同运行之间互不覆盖。
+* `path` 支持通配符，上传时打包成一个 zip，下载拿到的也是 zip。
+* 默认保留 90 天，`retention-days` 可以缩短；过期后不可下载。
+* 归属单次 run：页面手点、`actions/download-artifact@v4`（同一 workflow 的后续 job）、REST API 加 token（跨 workflow 只能用这条）。
+* 命中不到文件时默认只警告，run 仍是绿的；产物流水线建议加 `if-no-files-found: error`。
+
+它的作用是**把"这一次构建的字节"固定下来**：部署 job 下载它，而不是重新 `mvn package`。"构建一次、部署多次"就靠它——测试过的 jar 和发出去的 jar 是同一个文件，而不是"重新构建、理论上一样"的另一个。
+
+### cache 与 artifact 的区别
+
+| | cache | artifact |
+| --- | --- | --- |
+| 存什么 | 下载来的**依赖**（`~/.m2`、`node_modules`） | 构建出来的**产物**（jar、dist、镜像 tar） |
+| 何时写入 | job 末尾的 post 步骤 | 你写的 upload step 当场执行 |
+| 作用域 | 按 ref 隔离，跨运行复用 | 绑定单次 run，不跨运行 |
+| 目的 | 加速 | 交付 / 留证 |
+| 丢了会怎样 | 慢一点，结果不变 | 这次运行就没有可交付物 |
+
+一句话：**cache 加速下一次，artifact 记住这一次。** 所以实践中缓存只放依赖，产物一律走 artifact——缓存可以丢，制品不能错。
 
 ## 四、PR 与 merge：合并流程中的 CI
 
@@ -165,3 +220,273 @@ PR 只是夹在"推上去"和"合进去"之间的一段有闸门的流程。
 * 反对"每个团队拉一条长期 feature 分支"。正确姿势是**主干开发 + 短分支 + 强制 PR + 必需状态检查**（required status checks），让 main 永远处于绿的状态。
 * **分支保护规则比 PR 本身更重要**：main 一红，所有团队都停摆。
 * 高流量的仓库可以上 **merge queue**（GitHub Merge Queue / GitLab Merge Trains）：多个 PR 排队，逐个在最新 main 上验证后依次合并，避免"各自绿、合起来红"的连环失败。
+
+## 五、ci-demo：一个能跑的最小 CI（本项目实测）
+
+把第三节的骨架落成真东西：一个 Maven + JUnit 5 的小工程，配一条 `ci.yml`。下面的代码都已在 `ablllcd/git-action-test` 上跑绿。
+
+### 工程结构
+
+```text
+git-action-test/
+├── .github/workflows/ci.yml      # 流水线本体
+├── pom.xml                       # JDK 21 + JUnit 5，插件版本全部钉死
+├── .gitattributes                # * text=auto eol=lf，统一 LF
+└── src/
+    ├── main/java/com/example/Calculator.java
+    └── test/java/com/example/CalculatorTest.java
+```
+
+### 流水线
+
+`ci.yml` 的五个 step 对应骨架的 ① 触发 → ② 准备 → ③ 验证 → ④ 产出（⑤ 部署属于后文 CD 的部分，还没写）：
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21 并缓存 Maven 依赖
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: 编译 + 单元测试 + 打包
+        run: mvn -B -ntp verify
+
+      - name: 上传 jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: calculator-jar
+          path: target/*.jar
+          retention-days: 7
+```
+
+每行配置的用意：
+
+| 配置 | 为什么这么写 |
+| --- | --- |
+| `push` + `pull_request` 都监听 main | PR 上提前拦，merge 后兜底并出包 |
+| `permissions: contents: read` | 最小权限：CI 只读代码，不需要写仓库 |
+| `concurrency` + `cancel-in-progress` | 同一分支连着推，只保留最后一次运行 |
+| `cache: maven` | key 跟 `pom.xml` 哈希走；缓存在 job 末尾的 post 步骤保存 |
+| `upload-artifact` | 产物是 CI 的证据，也是 CD 的输入 |
+
+### 被测工程
+
+`pom.xml`：JDK 21、JUnit 5，**生命周期插件版本全部写死**（不依赖浮动版本，构建可复现）：
+
+```xml
+<properties>
+  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  <maven.compiler.release>21</maven.compiler.release>
+  <junit.version>6.0.1</junit.version>
+</properties>
+
+<dependencies>
+  <dependency>
+    <groupId>org.junit.jupiter</groupId>
+    <artifactId>junit-jupiter</artifactId>
+    <version>${junit.version}</version>
+    <scope>test</scope>
+  </dependency>
+</dependencies>
+```
+
+`Calculator.java` 提供 4 个方法，给"编译 + 测试 + 打包"当载体：
+
+```java
+package com.example;
+
+public class Calculator {
+
+    public int add(int a, int b) {
+        return a + b;
+    }
+
+    public int subtract(int a, int b) {
+        return a - b;
+    }
+
+    public int multiply(int a, int b) {
+        return a * b;
+    }
+
+    public int divide(int a, int b) {
+        if (b == 0) {
+            throw new IllegalArgumentException("division by zero");
+        }
+        return a / b;
+    }
+}
+```
+
+`CalculatorTest.java` 有 4 个用例，其中一个专门测异常分支：
+
+```java
+package com.example;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+class CalculatorTest {
+
+    private final Calculator calculator = new Calculator();
+
+    @Test
+    @DisplayName("1 + 2 = 3")
+    void addsTwoNumbers() {
+        assertEquals(3, calculator.add(1, 2));
+    }
+
+    @Test
+    @DisplayName("7 - 10 = -3，允许负数结果")
+    void subtractsTwoNumbers() {
+        assertEquals(-3, calculator.subtract(7, 10));
+    }
+
+    @Test
+    @DisplayName("6 * 7 = 42")
+    void multipliesTwoNumbers() {
+        assertEquals(42, calculator.multiply(6, 7));
+    }
+
+    @Test
+    @DisplayName("除以零抛 IllegalArgumentException")
+    void divisionByZeroThrows() {
+        assertThrows(IllegalArgumentException.class, () -> calculator.divide(1, 0));
+    }
+}
+```
+
+### 实测：一次改动，两次运行
+
+| | PR 上的 CI | merge 后的 CI |
+| --- | --- | --- |
+| 事件 | `pull_request` | `push` |
+| 实际跑在 | `refs/pull/3/merge`（合并预演） | `refs/heads/main`（`b3d2cd3`，merge commit） |
+| 耗时 | 19s | 24s |
+| 结果 | success | success |
+| 产物 | `calculator-jar` 2.2KB | 同左 |
+
+时间线：PR 在 `09:36:57` 创建，CI 在 `09:37:02` 触发，`09:37:51` 合并——**机器在合并前 49 秒就验过了**。
+
+### 四个结论
+
+1. **PR 上的 CI 跑在合并预演上**。`ci.yml` 是这个 PR 里才新增的文件，却立刻跑起来了：`pull_request` 加载的是 `refs/pull/N/merge`，那份提交里已经有它。而 `push` 到 `feature/ci-pipeline` 不会触发，因为 `push` 只监听 main。
+2. **打包仍然是 CI**。jar 上传成 artifact，没进任何运行环境；按第二节的"三问"（产物进环境了吗 / 有人观察到行为变化吗 / 能回滚吗）三问三否，还在 CI。
+3. **缓存按 ref 隔离**。缓存列表里有两份 key 完全相同（`setup-java-Linux-x64-maven-<pom.xml 哈希>`），ref 分别是 `refs/pull/3/merge` 和 `refs/heads/main`：PR 那份只归这个 PR 用，merge 后那轮没复用它，自己重新下载又存了一份。反向也验证了：后来的修复 PR 跑绿后，缓存总数仍是 2 份、没有新增 `refs/pull/5/merge`，说明它命中了 main 的缓存——**PR 可以复用 base 分支的缓存**。
+4. **收尾在 Post 步骤**。运行日志末尾的 `Post 安装 JDK 21 并缓存 Maven 依赖` 就是存缓存，`Post 拉取代码` 是擦掉 `GITHUB_TOKEN`。所以判断缓存是否命中，要在 setup-java 主步骤里找 `Cache restored`，保存发生在最后。
+
+### 红灯是怎么判定的：只看退出码
+
+CI 不认识"测试"这个概念，它只认一条命令的**退出码**：0 算成功，非 0 算失败。整条链是这样：
+
+```text
+JUnit 断言失败 → Surefire 记录失败 → Maven BUILD FAILURE，退出码 1
+→ runner 把该 step 标成 failure → job 结论 failure
+→ check run「build」= failure → ruleset 挡住合并
+```
+
+日志里能逐行对上：
+
+```text
+[INFO] Compiling 1 source file with javac ...              ← 编译是成功的
+[ERROR] CalculatorTest.subtractsTwoNumbers:23 expected: <3> but was: <-3>
+[ERROR] Tests run: 4, Failures: 1, Errors: 0, Skipped: 0
+[INFO] BUILD FAILURE
+[ERROR] Failed to execute goal ...:maven-surefire-plugin:3.5.4:test ... There are test failures.
+```
+
+`BUILD FAILURE` 后面点名的是 surefire，不是 compiler —— 说明红在测试，不是编译。两种失败都返回 1，但日志特征不同：
+
+| | 编译失败 | 测试失败 |
+| --- | --- | --- |
+| 关键词 | `COMPILATION ERROR`、`cannot find symbol` | `Tests run: ..., Failures: ...` |
+| 测试跑了吗 | 没跑 | 跑了 |
+| 报错的 goal | `maven-compiler-plugin` | `maven-surefire-plugin` |
+
+失败之后，后面的 step 一律 skipped：step 默认带隐式条件 `if: success()`，所以那次运行里 `上传 jar` 是灰的，jar 根本没生成。
+
+三个延伸：
+
+* **退出码会被"洗白"**：`continue-on-error: true`，或命令后面加 `|| true`，这一步红了 job 也不会红。慎用，只适合不阻塞的检查。
+* **check 绑定在 commit 上**：红记录在具体某个 commit 上，推新提交会重新跑一次 `build` 并覆盖结论，红灯随之翻绿。
+* **step 粒度的取舍**：编译、测试、打包合成一个 `mvn verify`，只会得到一个红步骤；拆成三个 step 才能一眼看出红在哪一环。
+
+### 两个坑
+
+* **删 workflow 要在 PR 里删**：删掉旧的 `demo.yml` 后，这个 PR 和之后的运行都不再出现 "GitHub Actions Demo"——`pull_request` 读的是合并预演，那里已经没有它了。
+* **`.gitattributes` 写 `* text=auto eol=lf`**：Windows 上 checkout 出来是 CRLF，带进 Ubuntu runner 跑脚本会报 `bad interpreter: /usr/bin/env: 'bash\r'`。
+
+## 补充知识：`mvn -B -ntp verify` 到底跑了什么
+
+### `mvn` 后面是阶段，不是命令
+
+Maven 的构建是一条固定顺序的生命周期，`verify` 是其中一个阶段。`mvn verify` 的含义是"从第一个阶段一路跑到 verify 为止"，**不是只执行 verify**。顺序（省略少数中间阶段）：
+
+```text
+validate → compile → test-compile → test → package → verify → install → deploy
+```
+
+`verify` 夹在 `package`（出 jar）和 `install`（装进本地仓库）之间，定位是**验收已经打出来的包**：集成测试（failsafe）、代码质量检查这类"需要拿产物跑"的验证，默认挂在这一阶段。
+
+### 同一个工程，换命令的差别
+
+| 命令 | 做到哪一步 | 结果 |
+| --- | --- | --- |
+| `mvn test` | test | 编译 + 单元测试，**不出 jar** |
+| `mvn package` | package | 编译 + 单测 + 打 jar |
+| `mvn verify` | verify | 再加集成测试 / 质量检查 |
+| `mvn install` | install | 再把 jar 装进本地 `~/.m2` |
+| `mvn deploy` | deploy | 再推到远程仓库（发布给别人用） |
+
+CI 的 build job 选 `verify`：单测跑了、包打了、验收也过了，但不会写本地仓库，更不会误发布。`install` / `deploy` 属于仓库/发布动作，不属于 build。
+
+### 在本项目里它实际执行了什么
+
+这个工程没配集成测试，所以 `verify` 阶段本身是空的，真正执行的是 package 及之前的插件绑定，构建日志能逐行对上：
+
+```text
+resources:resources  → compiler:compile → resources:testResources
+→ compiler:testCompile → surefire:test（4 个用例）→ jar:jar（出 jar）
+→ verify（无插件绑定，直接跳过）
+```
+
+所以当前配置下它和 `mvn package` 的结果几乎一样。写 `verify` 是为将来留钩子：以后加了 failsafe 集成测试或 checkstyle，它们默认绑在 verify 上，CI 文件不用改一行。
+
+### 两个参数
+
+* `-B`（batch mode）：关掉彩色和进度条，日志变成纯文本。
+* `-ntp`（no-transfer-progress）：关掉依赖下载的进度行。
+
+两个都不影响构建结果，只是让日志适合机器读。
+
+### 一个坑：本地复现要用 clean
+
+CI 的 runner 每次都是新机器，没有 `target/`，所以不需要 clean；本地反复跑会有残留（删掉的类还留在 `target/classes` 里），想复现 CI 就用 `mvn clean verify`。
