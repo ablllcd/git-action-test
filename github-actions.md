@@ -5,6 +5,33 @@ GitHub Actions 是 GitHub 自带的持续集成 / 持续交付（CI/CD）服务�
 官方文档：https://docs.github.com/zh/actions
 入门教程（中文）：https://docs.github.com/zh/actions/get-started/quickstart
 
+## 最小示例
+
+```yaml
+name: Hello CI
+
+# 触发条件：推送到 main、或向 main 发 PR
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 打印信息
+        run: |
+          echo "分支: ${{ github.ref_name }}"
+          echo "提交: ${{ github.sha }}"
+```
+
+`${{ }}` 里是表达式，`github` 是上下文对象，常用的有 `github.ref_name`（分支名）、`github.sha`、`github.event_name`（事件名）、`github.repository`。
+
 ## 核心概念
 
 ### 基本元素
@@ -114,32 +141,192 @@ jobs:
 
 对应不同平台的概念：GitLab CI 的 `resource_group`、Jenkins 的 `disableConcurrentBuilds()`、Argo CD 的同步锁，思路都是"给资源起个名字，同名就排队（或抢占）"。
 
-### 最小示例
+
+
+### 条件执行（if）
+
+`if` 决定"跑不跑"，可以写在 **job** 上（整个 job 跳过），也可以写在 **step** 上（只跳这一步）——它本身不是 step。
+
+| 位置 | 作用范围 | 为假时 |
+| --- | --- | --- |
+| job 的 `if` | 整个 job | job 显示 skipped，**runner 都不分配** |
+| step 的 `if` | 单个 step | 那一步 skipped，job 继续 |
 
 ```yaml
-name: Hello CI
-
-# 触发条件：推送到 main、或向 main 发 PR
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  deploy:
+    if: github.ref == 'refs/heads/main'     # job 级
     steps:
-      - name: 拉取代码
-        uses: actions/checkout@v4
-
-      - name: 打印信息
-        run: |
-          echo "分支: ${{ github.ref_name }}"
-          echo "提交: ${{ github.sha }}"
+      - run: ./deploy.sh
+        if: github.event_name == 'workflow_dispatch'   # step 级
+      - name: 上传报告
+        if: always()                        # 前面失败了也上传
 ```
 
-`${{ }}` 里是表达式，`github` 是上下文对象，常用的有 `github.ref_name`（分支名）、`github.sha`、`github.event_name`（事件名）、`github.repository`。
+表达式可以省略 `${{ }}`，直接写裸表达式；常用的有 `==`、`!=`、`&&`、`||`、`!`，以及 `contains()`、`startsWith()`、`endsWith()`。
+
+#### 隐式 success()
+
+step 的 `if` 里**不写状态函数时**，GitHub 会自动加上 `success()` 前缀——等价于"前面步骤都成功才跑"。所以这两个写法一样：
+
+```yaml
+        if: github.ref == 'refs/heads/main'
+        # 等价于
+        if: success() && github.ref == 'refs/heads/main'
+```
+
+一旦用了状态函数，隐式条件就被**替换**，前提要自己补全：
+
+```yaml
+        if: always() && github.ref == 'refs/heads/main'
+```
+
+| 状态函数 | 含义 |
+| --- | --- |
+| `success()` | 前面都成功（默认行为） |
+| `failure()` | 前面有失败 |
+| `cancelled()` | 运行被取消 |
+| `always()` | 无条件（常用于上传日志、发通知、回滚） |
+
+job 这边对应的是 `needs`：上游 job 失败时，下游 job 默认被跳过，除非 `if` 里带 `always()` 或 `failure()`。
+
+#### 常用判断
+
+```yaml
+    if: github.ref == 'refs/heads/main'          # 只在 main 上
+    if: github.event_name == 'pull_request'      # 只在 PR 上
+    if: needs.build.result == 'success'          # 上游 job 成功
+    if: contains(github.event.pull_request.labels.*.name, 'deploy')   # 打了标签才部署
+```
+
+#### 几个坑
+
+* **`if` 为假不是失败**。job 会显示 skipped，不会让流水线变红。但如果是"整个 workflow 都没触发"，那个 required check 根本不会出现，PR 会卡在 `Expected` 上。
+* **`secrets` 不能直接在 `if` 里比较**。要先把 secret 塞进 `env`，再判断 `env.XXX != ''`。
+* **`inputs` 是字符串**。手动触发的布尔参数写成字符串时，`if: inputs.enabled` 永远为真（非空字符串），要写成 `if: inputs.enabled == 'true'`。
+* 表达式区分类型：空字符串、`0`、`false`、`null` 为假，**字符串 `'false'` 为真**。
+
+### 环境（environment）
+
+一句话：`environment` 是 GitHub 侧的 **"发布目标"对象**。它有三层身份：发布目标的名字、一套发布规则、一本部署记录。
+
+**环境本身在 GitHub 上创建和配置，YAML 里只是引用。**
+
+| 在哪 | 做什么 |
+| --- | --- |
+| GitHub 网页：**Settings → Environments** | 创建环境、配审批人 / 等待时间 / 分支限制 / 环境级 secrets |
+| workflow 的 YAML | 只写 `environment: 名字` 去引用，不写任何规则 |
+| Actions 运行页 / Deployments | 看每次发布的记录和结果 |
+
+YAML 里能写的只有两个字段：
+
+```yaml
+    environment:
+      name: staging
+      url: http://localhost:18080    # 只是页面上的链接，GitHub 不会去探测
+```
+
+也可以简写 `environment: staging`，但那样不能带 url。
+
+引用它之后，这个 job 会获得：
+
+* **部署记录**：每次运行都会在 Environments / Deployments 页面留一条（谁、什么时候、哪个 commit、成败）
+* **发布规则**：审批、等待、分支限制（见下）
+* **环境级密钥**：只对引用了这个 environment 的 job 可见的 secrets / variables
+* **展示链接**：运行页面和仓库首页上那个 "View deployment"
+
+#### 环境上能配什么（Settings → Environments）
+
+| 配置 | 作用 |
+| --- | --- |
+| Required reviewers | 部署前必须有人点 Approve，job 停在 `Waiting for approval` |
+| Prevent self-review | 触发者不能自己批（演示时容易把自己挡住） |
+| Wait timer | 延迟执行，给反悔留时间 |
+| Deployment branches and tags | 限制只有 main / `v*` 标签能部署到这个环境 |
+| Environment secrets / variables | 只给这个环境的 job 用，比如生产库密码 |
+
+#### 三个容易混的概念
+
+| 概念 | 管什么 | 我们仓库里的实例 |
+| --- | --- | --- |
+| `runs-on` | 在**哪台机器**上跑 | WSL 上的 self-hosted runner |
+| `environment` | 这次发布**发到哪个环境**、受什么规则约束 | `staging` |
+| ruleset（分支保护） | 代码**能不能进 main** | required check `build` |
+
+一句话：**runs-on 是机器，environment 是发布目标，ruleset 保护主干。**
+
+#### 几个坑
+
+* **环境不存在时自动创建，且没有任何保护**。名字拼错（`producton`）不会报错，你会得到一个裸奔的"生产环境"。本项目第一次部署就是这样自动建出 `staging` 的：`protection_rules` 为空、`can_admins_bypass: true`。
+* **部署记录是 job 开跑时创建的，不是配环境时**。job 被 `if` 拦掉就不留记录；`in_progress` 那条的 `environment_url` 是空的，`success` 才把 `url` 写进去。
+* **一个 job 只能引用一个 environment**。要 staging → production 逐级推进，就得拆成两个 job（`needs` 串起来）或两个 workflow。
+* **同名环境是仓库级共享的**：不分分支，任何 workflow 引用它都落进同一套规则和同一本记录。
+* **`url` 不会被验证**，填错只是链接打不开，不影响部署。
+
+#### 和"持续交付 / 持续部署"的关系
+
+同一条流水线，区别只在 environment 上**有没有配 required reviewers**：
+
+```
+CI 成功 → deploy（environment: staging，无审批）     → 持续部署
+CI 成功 → deploy（environment: production，需审批）  → 持续交付（人点一下）
+```
+
+这也是 ci-cd.md 里那份"大多数公司停在持续交付"的现实落点。
+
+### runs-on：在哪台机器上跑
+
+`runs-on` 是 job 的字段，决定这个 job 交给哪台 runner。它本质是一次**标签查询**：GitHub 找一台"标签全部命中"的 runner 派过去。
+
+```yaml
+    runs-on: ubuntu-latest                 # 单个标签：字符串
+    runs-on: [self-hosted, staging]        # 多个标签：数组，AND 关系
+```
+
+| 写法 | 含义 |
+| --- | --- |
+| `ubuntu-latest` | GitHub 托管的 Ubuntu 机器 |
+| `self-hosted` | 任何自建 runner |
+| `[self-hosted, staging]` | 自建 **且** 打了 `staging` 标签的那台 |
+
+**数组是 AND，不是 OR**：`[self-hosted, staging]` 要求两个标签都具备；写成 `[self-hosted, linux]` 也一样，必须同时有。
+
+#### 自建 runner 的标签从哪来
+
+注册时自动带上一组，`--labels` 再加自定义的：
+
+| 标签 | 来源 |
+| --- | --- |
+| `self-hosted` | 自动，标识"不是 GitHub 托管" |
+| `linux` / `windows` / `macos` | 自动，按操作系统 |
+| `x64` / `arm64` | 自动，按架构 |
+| `staging` | 注册时 `--labels staging` 手动加的 |
+
+所以我们的 `./config.sh --name wsl-staging --labels staging` 跑完，标签是 `self-hosted, Linux, X64, staging`。
+
+**`--name` 和 `--labels` 别混**：
+
+| | 作用 | 我们填的 |
+| --- | --- | --- |
+| `--name` | 显示名，只出现在 Runners 列表和日志 | `wsl-staging` |
+| `--labels` | **参与匹配**，`runs-on` 认它 | `staging` |
+
+#### 匹配规则
+
+* **多台机器命中时会派给先空闲的那台**，不保证固定。要钉死机器就加唯一标签（如 `wsl-17022`）并写进 `runs-on`。
+* **没有机器命中时，job 会一直排队**（`Waiting for a runner to pick up this job`），直到超时失败。**标签拼错就是这样**，不会报配置错误。
+* GitHub 托管的 runner **不能加自定义标签**，所以 `staging` 天然只属于你自己那台。
+* `runs-on` 支持矩阵和表达式：
+
+```yaml
+    runs-on: ${{ matrix.os }}          # 配合 strategy.matrix 跑多平台
+```
+
+#### 几个坑
+
+* **`self-hosted` 一定要写**。只写 `staging` 也能匹配，但语义上少了一层"必须是自建机器"的保证。
+* **`runs-on` 和 `environment` 无关**。前者选机器，后者选发布目标；一个 job 两者都可以有。
+* **runner group 会再收一层**。组织级可以限制哪些仓库能用某个 group 的 runner，`runs-on` 匹配不到就可能一直排队。
 
 ### 触发方式
 
@@ -158,32 +345,53 @@ on:
 注意：
 
 * `schedule` 的 cron 是 UTC，北京时间要减 8 小时换算。
-* 用 `workflow_dispatch` 可以在 Actions 页面手动触发并填参数。
+* `workflow_dispatch` 带上参数后，可以在 Actions 页面手动触发并填值，见下。
 * `pull_request` 默认只对"目标分支是本仓库分支"的 PR 生效，来自 fork 的 PR 拿不到 secrets，这是安全设计。
 
-### workflow 的目标分支
-
-一个 workflow 在哪些分支上生效，由**两层机制**共同决定，缺一不可：
-
-1. **加载**：事件发生 → 得到那个 ref → 解析成 commit → 只读**这个 commit** 里的 `.github/workflows/*.yml`。其它分支上的文件完全不参与。
-2. **过滤**：再用 `on.<事件>` 下的 `branches` / `tags` / `paths` 判定，全部满足才跑（是 AND 关系）。
+#### workflow_dispatch：手动触发，可带参数
 
 ```yaml
 on:
-  push:
-    branches: [main]                 # 维度一：分支
-    paths: ["src/**", "pom.xml"]     # 维度二：变动文件，二者都满足才触发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要部署的镜像 tag（留空用 main 最新提交）"
+        required: false
+        default: ""
 ```
 
-不同事件里"自己的分支"指的不是同一个东西：
+* 页面上 Actions → 选中 workflow → Run workflow，填参数后运行。
+* 参数用 `${{ inputs.tag }}` 读（老写法 `${{ github.event.inputs.tag }}` 也行）。
+* `inputs` 只在 `workflow_dispatch` / `workflow_call` 里有值；换成 push / PR 触发它就是空的，写回退逻辑时要考虑。
+* 典型用途：重跑、**回滚**（填一个旧镜像的 sha）、跳过等待直接发布。
 
-| 事件 | 读哪个 ref 的 workflow 文件 | `branches` 判的是谁 |
-| --- | --- | --- |
-| `push` | 被 push 的那个 ref | 这个 ref 自己 |
-| `pull_request` | `refs/pull/N/merge`（合并预演） | **目标（base）分支** |
-| `schedule` / `workflow_dispatch` / `repository_dispatch` | **只认默认分支** | — |
+#### workflow_run：等另一个 workflow 跑完再触发
 
-> 不过不用很在意这件事，因为通常只会在主分支上维护 workflow 文件，其它分支CI到主分支并走主分支的workflow。
+```yaml
+on:
+  workflow_run:
+    workflows: [CI]        # 上游 workflow 的 name，不是文件名
+    types: [completed]     # 运行结束就触发（成功、失败、取消都算）
+    branches: [main]       # 只认 head 分支是 main 的上游运行
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `workflows` | 监听哪个 workflow，写它的 `name:` 值 |
+| `types` | `completed` 表示"结束即触发"，**不区分成功还是失败** |
+| `branches` | 过滤上游运行的 head 分支；PR 上的 CI（head 是 feature 分支）不会触发 |
+
+要点：
+
+* **结束 ≠ 成功**，要自己过滤：
+  ```yaml
+  if: github.event.workflow_run.conclusion == 'success'
+  ```
+* 上游信息从 `github.event.workflow_run` 取：`head_sha`、`head_branch`、`conclusion`、`event`。最常用的交接物是 `head_sha`——上下游约定用它打镜像 tag。
+* **跨 workflow 不能传 outputs**（那是同一 workflow 内 `needs` 的能力）。要传东西只能靠：commit sha、registry / artifact、或 REST API。
+* 它读的是**默认分支**上的 workflow 文件，并且**有 secrets 权限**，所以不要在这类 workflow 里 checkout 并执行上游带来的不可信代码。
+* 常见用途：CI 绿了再部署。比用 `push` 触发更安全——`push` 会和 CI 同时开始，可能拉到还没构建好的镜像。
+* 坑：上游压根没跑（比如被 `paths` 过滤掉），下游就永远不触发，表现为"代码合了却没上线"，很难查。
 
 ## 项目架构
 
@@ -220,43 +428,97 @@ workflow 文件放在仓库根目录的 `.github/workflows/` 下，后缀 `.yml`
 * PR 来自 fork 时拿不到 secrets，这是为了防止别人偷你的密钥。
 * 环境变量（非机密）放在仓库 Variables 里，用 `vars.XXX` 引用。
 
-## 权限与 GITHUB_TOKEN
+## 本地 runner
 
-每次 workflow 运行都会自动注入一个 `GITHUB_TOKEN`，用来操作仓库（推代码、发 release、评论 PR 等）。默认权限通常只有读，要写就显式声明：
+托管 runner 跑在 GitHub 的机器上，访问不到你的内网、本机 Docker、NAS。需要这些时，就把自己的机器注册成 **self-hosted runner**：一个你启动的进程，主动向 GitHub 轮询"有没有活"。它不需要公网 IP，也不需要开入站端口。
 
-```yaml
-permissions:
-  contents: write
-  pull-requests: write
+### 注册流程
+
+1. 仓库 **Settings → Actions → Runners → New self-hosted runner**，选 Linux / x64
+2. 页面给的命令里，真正只需要 `--token` 那一串（1 小时有效）
+3. 下载、解压、配置：
+
+```bash
+mkdir -p ~/actions-runner && cd ~/actions-runner
+curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz
+tar xzf runner.tar.gz && rm runner.tar.gz
+
+./config.sh \
+  --url https://github.com/<owner>/<repo> \
+  --token <注册令牌> \
+  --name wsl-staging \
+  --labels staging \
+  --work _work \
+  --unattended
 ```
 
-原则是最小权限：哪个 job 需要什么就给什么，不要图省事写 `write-all`。
+* `--labels`：给 runner 贴标签，workflow 里用 `runs-on: [self-hosted, staging]` 选中它
+* `--unattended`：不交互，直接保存配置
+* `--replace`：同名 runner 已存在时替换
 
-## 节省时间的小技巧
+### 启动方式
+
+| 方式 | 命令 | 特点 |
+| --- | --- | --- |
+| 前台 | `./run.sh` | 关掉终端就停，适合先验证 |
+| 后台 | `setsid nohup ./run.sh > runner.log 2>&1 < /dev/null &` | 能常驻，但机器重启后不自启 |
+| systemd 服务（推荐） | `sudo ./svc.sh install && sudo ./svc.sh start` | 随系统启动，需要 sudo 密码 |
+
+验证是否连上：看 `_diag/Runner_*.log`，出现 `Listening for Jobs` 就说明在等任务了。
+
+### 在 workflow 里用它
 
 ```yaml
-# 同一分支连续推送时，取消上一次还在跑的运行
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: [self-hosted, staging]   # 两个标签都要匹配
+    steps:
+      - run: ./scripts/deploy.sh
 ```
 
-* 用 `actions/cache@v4` 缓存构建目录，但缓存 key 要带上依赖文件哈希，例如 `${{ hashFiles('**/pom.xml') }}`。
-* 慢的步骤拆到后面的 job，先用 `needs` 串起来，让"编译 + 快测"先给出结果。
-* 只想在特定路径变更时触发，可以用 `paths` 过滤。
+`self-hosted` 是隐式标签，`staging` 是你自己加的显式标签；两个一起写，避免误派到别的机器。
 
-## 常见坑
+### 安全红线
 
-* 引用的 action 用 `@master` 这种浮动版本，上游一改你的流水线就可能挂，**固定到 `@v4` 或 commit SHA**。
-* 默认分支现在叫 `main`，网上很多老教程写的 `master` 直接抄会不触发。
-* `run` 默认在仓库根目录执行，子目录项目要写 `working-directory: backend`。
-* 一个 job 内的 step 之间文件是保留的（同一台机器），但 job 之间不保留，跨 job 传文件要用 artifact。
-* `runs-on` 的 runner 是干净环境，每次都要重新 checkout 和装依赖，别指望状态残留。
-* 免费额度：公开仓库一般免费，私有仓库按账户计划给一定分钟数，超出按分钟计费，具体以 GitHub 官网当前价格为准。
+* **绝不要用它跑不可信代码**。self-hosted runner 的 job 直接在你的机器上执行，一旦 workflow 被执行了 PR 里的脚本，对方就拿到了你机器上的一切（Docker、SSH key、环境变量）。
+* 只把 `self-hosted` 留给"只在 main 上、由可信提交触发"的 job（比如 deploy），PR 验证继续用托管 runner。
+* 需要更严时，用 **runner group** + 环境审批限制哪些 workflow 能用它。
 
-## 参考
 
-* GitHub Actions 中文文档：https://docs.github.com/zh/actions
-* 持续集成（官方）：https://docs.github.com/zh/actions/get-started/continuous-integration
-* Action 市场：https://github.com/marketplace?type=actions
-* 阮一峰《GitHub Actions 入门教程》：https://www.ruanyifeng.com/blog/2019/09/getting-started-with-github-actions.html （概念讲得清楚，但示例是 2019 年的，`@master` 和 `master` 分支要按现在的写法改）
+### 和托管 runner 的取舍
+
+| | 托管 runner（ubuntu-latest） | self-hosted |
+| --- | --- | --- |
+| 网络位置 | GitHub 机房，进不了你内网 | 和部署目标同一网络 |
+| 维护 | 零 | 系统、Docker、安全补丁都要自己管 |
+| 缓存 | 每次干净，靠 Actions 缓存加速 | 本地 Docker 层可复用，天然快 |
+| 安全 | 隔离好 | **跑什么代码就等于信任什么代码** |
+| 成本 | 公开仓库免费 | 自己的机器 |
+
+一句话：**托管 runner 负责"验证代码"，self-hosted 负责"接触你的内网和机器"**，分工清楚才安全。
+
+## 其它
+
+### workflow 的目标分支
+
+一个 workflow 在哪些分支上生效，由**两层机制**共同决定，缺一不可：
+
+1. **加载**：事件发生 → 得到那个 ref → 解析成 commit → 只读**这个 commit** 里的 `.github/workflows/*.yml`。其它分支上的文件完全不参与。
+2. **过滤**：再用 `on.<事件>` 下的 `branches` / `tags` / `paths` 判定，全部满足才跑（是 AND 关系）。
+
+```yaml
+on:
+  push:
+    branches: [main]                 # 维度一：分支
+    paths: ["src/**", "pom.xml"]     # 维度二：变动文件，二者都满足才触发
+```
+
+不同事件里"自己的分支"指的不是同一个东西：
+
+| 事件 | 读哪个 ref 的 workflow 文件 | `branches` 判的是谁 |
+| --- | --- | --- |
+| `push` | 被 push 的那个 ref | 这个 ref 自己 |
+| `pull_request` | `refs/pull/N/merge`（合并预演） | **目标（base）分支** |
+| `schedule` / `workflow_dispatch` / `repository_dispatch` | **只认默认分支** | — |
+
+> 不过不用很在意这件事，因为通常只会在主分支上维护 workflow 文件，其它分支CI到主分支并走主分支的workflow。
