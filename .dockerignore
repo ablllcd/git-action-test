@@ -1,0 +1,7 @@
+# 构建上下文里不需要的东西越少，docker build 越快
+target/
+.git/
+.github/
+*.md
+.idea/
+.vscode/
