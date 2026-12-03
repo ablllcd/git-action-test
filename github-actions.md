@@ -24,6 +24,96 @@ GitHub Actions 是 GitHub 自带的持续集成 / 持续交付（CI/CD）服务�
 * job 之间默认并行，用 `needs` 声明依赖顺序。
 * action 可以被别人引用，引用格式是 `owner/repo@版本`，例如 `actions/setup-node@v4`。
 
+#### action 的 post 步骤
+
+action 可以在 `action.yml` 里再声明一段收尾脚本（post）。被 `uses:` 使用时 runner 会把它登记下来，**job 结束时倒序执行**（先登记的收尾后跑），日志里显示为 `Post <step 名>`。
+
+* 默认无条件执行，前面 step 失败也照样跑，适合擦凭证、存缓存这类"必须做"的收尾。
+* 例子：`actions/checkout` 的 post 会擦掉 git 配置里的 `GITHUB_TOKEN`；`actions/setup-java` 的 post 负责**保存 Maven 缓存**（所以 `cache: maven` 的缓存在运行末尾才生成）。
+* 主步骤可用 `::save-state` 存值，post 阶段通过 `state.xxx` 读回，用来传递"这次要不要保存、存什么"。
+
+### 权限：主体 / 资源 / 动作
+
+任何权限系统都在回答三个问题：**谁**（主体）对**什么**（资源）能**做什么**（动作）。GitHub Actions 里的对应关系：
+
+| 要素 | 问的是 | Actions 里的体现 |
+| --- | --- | --- |
+| 主体 | 谁在操作 | `GITHUB_TOKEN`：每次运行临时发放，job 结束即失效 |
+| 资源 | 对什么操作 | scope 名：`contents`、`packages`、`pull-requests`… |
+| 动作 | 允许到哪一级 | `read` / `write` / `none` |
+
+声明位置可以在 workflow 顶层（所有 job 生效），也可以只写在某个 job 上：
+
+```yaml
+permissions:
+  contents: read          # 只能读代码
+
+jobs:
+  push-image:
+    permissions:
+      contents: read
+      packages: write     # 只有这个 job 能推镜像
+```
+
+两条容易搞错的语义：
+
+* **默认拒绝**：显式写了 `permissions` 之后，没列出来的 scope 自动是 `none`。
+* **不写 ≠ 没权限**：不写就用仓库设置里的默认值（老仓库常是 read/write），所以值得显式钉死。
+
+常见 scope 对照：
+
+| 想做的事 | 需要的 scope |
+| --- | --- |
+| 读代码、跑测试、打 jar | `contents: read` |
+| 推镜像到 ghcr.io | `packages: write` |
+| 在 PR 上评论、打标签 | `pull-requests: write`、`issues: write` |
+| 打 tag、发 Release | `contents: write` |
+
+其他平台是同一个模型，只是换了词：
+
+| 平台 | 主体 | 动作的表达 |
+| --- | --- | --- |
+| GitLab CI | `CI_JOB_TOKEN` | 范围固定，比 GitHub 更窄 |
+| AWS IAM | IAM Role | `s3:GetObject` / `s3:PutObject` |
+| Kubernetes RBAC | ServiceAccount | `get` / `list` / `create` / `delete` |
+| OAuth 2.0 | 第三方应用 | scope 字符串（`repo`、`read:user`） |
+
+记住三条原则：**最小权限、默认拒绝、凭证短命**——换个平台照样成立。`GITHUB_TOKEN` 的具体用法见下文《权限与 GITHUB_TOKEN》。
+
+### 并发组（concurrency）
+
+`concurrency` 声明一个**具名的互斥组**：group 名字相同的运行互斥——新的进来时，旧的要么被取消、要么排队。它不改变构建逻辑，只决定"同时允许跑几份"。
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+```
+
+| 配置 | 同一组里来了新运行 | 适合场景 |
+| --- | --- | --- |
+| `cancel-in-progress: true` | 杀掉正在跑的旧的 | CI、lint、构建（旧结果已无意义） |
+| `cancel-in-progress: false` | 排队，依次执行 | 部署（不能把正在上线的流程半路杀死） |
+| 不写 `concurrency` | 全部并行 | 会白烧时长，多个运行可能同时改同一环境 |
+
+**group 怎么命名**决定了"互斥的范围"。上面的写法带上了 `github.workflow`，所以粒度是"某个 workflow 的某个分支"：
+
+* 同一分支连推三次：只有最后一次跑完，前两次被取消（显示为 cancelled，不是 failure）。
+* 不同分支、不同 workflow 互不影响。
+* 如果只写 `${{ github.ref }}`，`ci.yml` 和 `deploy.yml` 会被归进同一组，**CI 一重跑就会把正在进行的部署取消**。
+
+`concurrency` 也能写在 job 上，适合"同一环境不许并发部署"：
+
+```yaml
+jobs:
+  deploy:
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false    # 排队，不杀正在跑的
+```
+
+对应不同平台的概念：GitLab CI 的 `resource_group`、Jenkins 的 `disableConcurrentBuilds()`、Argo CD 的同步锁，思路都是"给资源起个名字，同名就排队（或抢占）"。
+
 ### 最小示例
 
 ```yaml
@@ -114,111 +204,6 @@ workflow 文件放在仓库根目录的 `.github/workflows/` 下，后缀 `.yml`
 可在 GitHub 仓库的 Actions 页面查看 workflow 运行情况，点进某次运行可以看到每个 job 的日志。
 
 
-
-## 一个 Java / Maven 的完整例子
-
-```yaml
-name: Java CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
-# 最小权限：默认只读，需要写操作时单独声明
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      # 安装 JDK，同时用 setup-java 自带的 cache 缓存 ~/.m2
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
-
-      - name: 编译与单测
-        run: mvn -B -ntp verify
-
-      # 把构建产物 jar 上传，供下载或后续 job 使用
-      - name: 上传 jar
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-jar
-          path: target/*.jar
-          retention-days: 7
-```
-
-几个说明：
-
-* `-B` 是批处理模式，日志不带进度条，适合 CI；`-ntp` 关掉下载进度输出，让日志更干净。
-* `cache: maven` 会按 `pom.xml` 的哈希缓存依赖，命中后构建大幅提速。
-* 上传的 artifact 默认保留 90 天，可以用 `retention-days` 缩短。
-
-## 需要数据库的测试
-
-job 里可以起 sidecar 容器，测试连 `localhost:3306` 即可：
-
-```yaml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8
-        env:
-          MYSQL_ROOT_PASSWORD: root
-          MYSQL_DATABASE: test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -proot"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
-      - run: mvn -B -ntp test
-```
-
-`options` 里的健康检查用来等数据库真正就绪，否则测试可能连不上就报错。
-
-## 多版本矩阵
-
-想同时在多个 JDK 版本上验证：
-
-```yaml
-jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false          # 一个组合失败不影响其它组合
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        java: ["11", "17", "21"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.java }}
-      - run: mvn -B -ntp verify
-```
-
-注意：3 个 JDK × 2 个系统 = 6 个 job 并行，每个都算时长，别滥用。
 
 ## 机密信息
 
