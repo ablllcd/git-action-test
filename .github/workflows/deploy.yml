@@ -1,0 +1,110 @@
+name: Deploy
+
+# 两种入口：
+# 1. workflow_run：CI 在 main 上成功 → 自动部署（持续部署的典型入口）
+# 2. workflow_dispatch：手动指定 tag，方便回滚和重发
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要部署的镜像 tag（留空则用最近一次 main 的提交 sha）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+
+# 部署不能被新运行杀掉：排队执行，且一次只跑一个
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # 只响应 main 上 CI 成功的运行；PR 里的 CI 不触发部署
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: [self-hosted, staging]
+    timeout-minutes: 15
+    environment:
+      name: staging
+      # 这台 WSL 的 8080 被别的容器占着，我们映射到 18080
+      url: http://localhost:18080
+
+    steps:
+      - name: 计算镜像地址
+        id: meta
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.event.workflow_run.head_sha }}"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "将部署 $IMAGE:$TAG"
+
+      - name: 登录 ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: 记录当前运行的镜像（回滚用）
+        id: prev
+        run: |
+          OLD="$(docker inspect -f '{{.Config.Image}}' calculator 2>/dev/null || true)"
+          echo "image=$OLD" >> "$GITHUB_OUTPUT"
+          echo "回滚点: ${OLD:-（无，首次部署）}"
+
+      - name: 拉取新镜像
+        run: docker pull "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+
+      - name: 重启容器
+        run: |
+          # 只动我们自己的容器，避免误删这台机器上的其它服务
+          # --restart unless-stopped：WSL/docker 重启后容器自动回来
+          docker rm -f calculator 2>/dev/null || true
+          docker run -d --name calculator --restart unless-stopped \
+            -p 18080:8080 \
+            "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+
+      - name: 健康检查（失败自动回滚）
+        run: |
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:18080/health | grep -q '^ok$'; then
+              echo "健康检查通过（第 ${i} 次尝试）"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "::error::健康检查连续失败，开始回滚"
+          docker logs --tail 50 calculator || true
+          docker rm -f calculator || true
+
+          PREV="${{ steps.prev.outputs.image }}"
+          if [ -n "$PREV" ]; then
+            docker run -d --name calculator --restart unless-stopped -p 18080:8080 "$PREV"
+            echo "已回滚到 $PREV"
+          else
+            echo "没有历史镜像可回滚"
+          fi
+          exit 1
+
+      - name: 生成发布摘要
+        if: always()
+        run: |
+          echo "### 部署结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 镜像：\`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 环境：staging（WSL self-hosted runner）" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            docker ps --filter name=calculator --format 'table {{.Image}}\t{{.Status}}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
