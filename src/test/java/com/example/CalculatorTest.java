@@ -13,8 +13,7 @@ class CalculatorTest {
     @Test
     @DisplayName("1 + 2 = 3")
     void addsTwoNumbers() {
-        // 故意写错：期望 4 而不是 3，用来验证 CI 能拦住红灯（下一个提交会修好）
-        assertEquals(4, calculator.add(1, 2));
+        assertEquals(3, calculator.add(1, 2));
     }
 
     @Test
