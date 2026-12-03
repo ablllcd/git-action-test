@@ -43,11 +43,11 @@ jobs:
         id: meta
         run: |
           IMAGE="ghcr.io/${{ github.repository }}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${{ github.event.workflow_run.head_sha }}"
-          fi
+          TAG="${{ inputs.tag }}"
+          # 手动触发没填 tag 时，用触发这次 CI 的提交 sha
+          if [ -z "$TAG" ]; then TAG="${{ github.event.workflow_run.head_sha }}"; fi
+          # 手动触发时没有 workflow_run 上下文，退回当前运行的提交
+          if [ -z "$TAG" ]; then TAG="${{ github.sha }}"; fi
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "将部署 $IMAGE:$TAG"
