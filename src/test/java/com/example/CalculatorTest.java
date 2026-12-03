@@ -19,7 +19,8 @@ class CalculatorTest {
     @Test
     @DisplayName("7 - 10 = -3，允许负数结果")
     void subtractsTwoNumbers() {
-        assertEquals(-3, calculator.subtract(7, 10));
+        // 故意引入符号错误：期望 3 而不是 -3，用于验证 required check 能挡住合并
+        assertEquals(3, calculator.subtract(7, 10));
     }
 
     @Test
